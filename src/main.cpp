@@ -14,6 +14,7 @@
 #include <Geode/loader/Loader.hpp>
 #include <Geode/loader/Mod.hpp>
 #include "styles.hpp"
+#include "credits.hpp"
 #include <algorithm>
 #include <cmath>
 #include <iomanip>
@@ -24,6 +25,7 @@
 #include <thread>
 #include <vector>
 #include <deque>
+#include <ctime>
 
 using namespace geode::prelude;
 using geode::CommonFilter;
@@ -153,7 +155,8 @@ Reply generate(std::string const& body) {
         result.append(buf, got);
         if (result.size() > 1000000) return {false, "Response too large."};
     }
-    return {status == 200, result, std::wstring(modeBuffer) == L"preset" ? "preset" : "ai"};
+    auto mode = std::wstring(modeBuffer);
+    return {status == 200, result, mode == L"preset" ? "preset" : mode == L"fast" ? "fast" : "ai"};
 }
 
 bool validScene(std::string const& scene) {

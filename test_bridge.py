@@ -1,9 +1,11 @@
 import unittest
 from bridge import (make_scene, normalize_palette, normalize_layer_numbers,
-                    resolve_style, preset_plan, custom_palette)
+                    resolve_style, preset_plan, custom_palette, fast_plan,
+                    generate_scene, cached_ai_plan)
 from styles import STYLES, STYLE_NAMES, PROFILES
 from pathlib import Path
 import re
+from unittest.mock import patch
 
 
 class SceneTests(unittest.TestCase):
@@ -89,6 +91,29 @@ class SceneTests(unittest.TestCase):
     def test_editor_style_catalog_matches(self):
         header = Path(__file__).with_name("src").joinpath("styles.hpp").read_text(encoding="utf-8")
         self.assertEqual(re.findall(r'"([^"]+)"', header), STYLE_NAMES)
+
+    def test_fast_generation_never_calls_ollama(self):
+        self.request["description"] = "Blue water with bubbles, no animation"
+        with patch("bridge.plan_with_ai", side_effect=AssertionError("Unexpected AI call")):
+            scene, mode = generate_scene(self.request)
+        self.assertEqual(mode, "fast")
+        self.assertTrue(scene.endswith(";"))
+        plan = fast_plan(resolve_style("Auto", self.request["description"]), self.request["description"])
+        self.assertEqual(plan["layers"][0]["motif"], "bubble")
+        self.assertTrue(all(layer["motion"] == "none" for layer in plan["layers"]))
+        self.assertEqual(plan["colors"][1], "#258BFF")
+
+    def test_optional_ai_cache_and_fallback(self):
+        self.request.update(description="Aquarium", use_ai=True)
+        cached_ai_plan.cache_clear()
+        with patch("bridge.plan_with_ai", return_value=self.plan) as model:
+            self.assertEqual(generate_scene(self.request)[1], "ai")
+            self.assertEqual(generate_scene(self.request)[1], "ai")
+            self.assertEqual(model.call_count, 1)
+        cached_ai_plan.cache_clear()
+        with patch("bridge.plan_with_ai", side_effect=TimeoutError("timeout")):
+            self.assertEqual(generate_scene(self.request)[1], "preset")
+        cached_ai_plan.cache_clear()
 
 
 if __name__ == "__main__":

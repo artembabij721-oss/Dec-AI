@@ -12,6 +12,33 @@ bool validHex(std::string const& value) {
     return value.find_first_not_of("0123456789abcdefABCDEF", start) == std::string::npos;
 }
 
+long long creditDay() {
+    return static_cast<long long>(std::time(nullptr)) / 86400;
+}
+
+void saveCredits(CreditState const& state) {
+    geode::Mod::get()->setSavedValue<std::string>(
+        "credits-v1", std::to_string(state.halfCredits) + " " + std::to_string(state.day));
+}
+
+CreditState getCredits() {
+    auto today = creditDay();
+    auto saved = geode::Mod::get()->getSavedValue<std::string>("credits-v1", "");
+    CreditState state{100, today};
+    std::istringstream in(saved);
+    long long half = 0, day = 0;
+    if (in >> half >> day && half >= 0 && half <= 1000000000000LL && day >= 0 && day <= 100000000LL)
+        state = {half, day};
+    updateDailyCredits(state, today);
+    auto encoded = std::to_string(state.halfCredits) + " " + std::to_string(state.day);
+    if (encoded != saved) saveCredits(state);
+    return state;
+}
+
+std::string creditText(long long half) {
+    return std::to_string(half / 2) + (half % 2 ? ".5" : "");
+}
+
 CCMenuItemSpriteExtra* uiButton(CCMenu* menu, std::string const& title, CCObject* target,
                                 cocos2d::SEL_MenuHandler callback, CCPoint position, float maxWidth) {
     auto sprite = ButtonSprite::create(title.c_str());
@@ -111,14 +138,20 @@ public:
 class SettingsPopup : public Popup {
     geode::TextInput* colorInput = nullptr;
     geode::Toggler* background = nullptr;
+    geode::Toggler* aiPlanning = nullptr;
     bool setup() {
-        if (!Popup::init(420, 255)) return false;
+        if (!Popup::init(420, 285)) return false;
         setTitle("Dec AI Settings");
-        uiLabel(m_mainLayer, "Change level background", {155, 192}, .75f);
+        uiLabel(m_mainLayer, "Change level background", {155, 230}, .75f);
         background = geode::Toggler::createWithStandardSprites(.75f);
-        background->setPosition({325, 192});
+        background->setPosition({325, 230});
         if (geode::Mod::get()->getSavedValue<bool>("background", false)) background->toggle();
         m_mainLayer->addChild(background, 5);
+        uiLabel(m_mainLayer, "Ollama planning (slower)", {155, 193}, .75f);
+        aiPlanning = geode::Toggler::createWithStandardSprites(.75f);
+        aiPlanning->setPosition({325, 193});
+        if (geode::Mod::get()->getSavedValue<bool>("ai-planning", false)) aiPlanning->toggle();
+        m_mainLayer->addChild(aiPlanning, 5);
         uiLabel(m_mainLayer, "Custom color (hex, optional)", {210, 151}, .72f);
         colorInput = geode::TextInput::create(190, "#42BFFF", "chatFont.fnt");
         colorInput->setCommonFilter(geode::CommonFilter::None);
@@ -135,6 +168,7 @@ class SettingsPopup : public Popup {
         auto color = colorInput->getString();
         if (!validHex(color)) { alert("Enter a 6-digit hex color, or leave it empty."); return; }
         geode::Mod::get()->setSavedValue<bool>("background", background->isToggled());
+        geode::Mod::get()->setSavedValue<bool>("ai-planning", aiPlanning->isToggled());
         geode::Mod::get()->setSavedValue<std::string>("custom-color", color);
         onClose(nullptr);
     }
@@ -172,7 +206,7 @@ void addHistory(bool user, std::string text) {
 
 struct PendingMessage {
     std::string text, style, color;
-    bool background;
+    bool background, aiPlanning;
 };
 
 std::vector<std::string> wrapChatLines(std::string const& text) {
@@ -220,17 +254,13 @@ class ChatPopup : public Popup {
     geode::ScrollLayer* scroll = nullptr;
     geode::TextInput* input = nullptr;
     CCLabelBMFont* styleLabel = nullptr;
+    CCLabelBMFont* creditsLabel = nullptr;
     std::deque<PendingMessage> pending;
     bool closed = false;
+    struct RenderedRow { CCNode* node; float height; ChatEntry entry; };
+    std::deque<RenderedRow> rendered;
 
-    void redraw() {
-        if (!scroll) return;
-        auto content = scroll->m_contentLayer;
-        content->removeAllChildrenWithCleanup(true);
-        struct Row { CCNode* node; float height; };
-        std::vector<Row> rows;
-        float total = 8.f;
-        for (auto const& item : chatHistory) {
+    RenderedRow makeRow(ChatEntry const& item) {
             auto row = CCNode::create();
             auto lines = wrapChatLines(item.text);
             std::vector<CCLabelBMFont*> labels;
@@ -264,20 +294,53 @@ class ChatPopup : public Popup {
             auto bg = CCLayerColor::create(item.user ? ccc4(42, 46, 56, 220) : ccc4(35, 38, 44, 220),
                                             388.f, rowHeight);
             row->addChild(bg, -1);
-            rows.push_back({row, rowHeight});
-            total += rowHeight + 5;
+            return {row, rowHeight, item};
+    }
+
+    void redraw() {
+        if (!scroll) return;
+        auto content = scroll->m_contentLayer;
+        auto same = [](ChatEntry const& a, ChatEntry const& b) {
+            return a.user == b.user && a.text == b.text;
+        };
+        // Keep existing nodes when history grows or its oldest entry is removed.
+        size_t overlap = std::min(rendered.size(), chatHistory.size());
+        while (overlap > 0) {
+            bool match = true;
+            for (size_t i = 0; i < overlap; ++i) {
+                if (!same(rendered[rendered.size() - overlap + i].entry, chatHistory[i])) {
+                    match = false;
+                    break;
+                }
+            }
+            if (match) break;
+            --overlap;
         }
+        while (rendered.size() > overlap) {
+            rendered.front().node->removeFromParentAndCleanup(true);
+            rendered.pop_front();
+        }
+        for (size_t i = overlap; i < chatHistory.size(); ++i) {
+            auto row = makeRow(chatHistory[i]);
+            content->addChild(row.node);
+            rendered.push_back(row);
+        }
+        float total = 8.f;
+        for (auto const& row : rendered) total += row.height + 5;
         float height = std::max(150.f, total);
         content->setContentSize({396, height});
         float y = height - 4;
-        for (auto const& row : rows) {
+        for (auto const& row : rendered) {
             y -= row.height;
             row.node->setPosition({4, y});
-            content->addChild(row.node);
             y -= 5;
         }
         scroll->scrollToFromTop(std::max(0.f, height - 150.f));
         if (styleLabel) styleLabel->setString(DEC_AI_STYLES[savedStyle()]);
+        if (creditsLabel) {
+            auto state = getCredits();
+            creditsLabel->setString(("Credits: " + creditText(state.halfCredits) + "  |  25 per message").c_str());
+        }
     }
     bool setup() {
         loadHistory();
@@ -300,7 +363,7 @@ class ChatPopup : public Popup {
         input->setPosition({165, 48});
         m_mainLayer->addChild(input, 3);
         uiButton(menu, "Send", this, menu_selector(ChatPopup::onSend), {365, 48}, 86);
-        uiLabel(m_mainLayer, "Each message places decoration. Undo is available.", {220, 18}, .52f);
+        creditsLabel = uiLabel(m_mainLayer, "", {220, 18}, .58f);
         redraw();
         return true;
     }
@@ -310,11 +373,18 @@ class ChatPopup : public Popup {
         auto text = input->getString();
         if (text.find_first_not_of(" \t\r\n") == std::string::npos) return;
         if (pending.size() >= 8) { alert("Wait for the queued messages to finish."); return; }
+        auto reserved = static_cast<long long>(pending.size()) + (busy ? 1 : 0);
+        if (getCredits().halfCredits < (reserved + 1) * CHAT_COST) {
+            alert("This message costs 25 Credits. Daily rewards add 0.5 Credits.");
+            redraw();
+            return;
+        }
         input->setString("");
         addHistory(true, text);
         pending.push_back({text, DEC_AI_STYLES[savedStyle()],
             geode::Mod::get()->getSavedValue<std::string>("custom-color", ""),
-            geode::Mod::get()->getSavedValue<bool>("background", false)});
+            geode::Mod::get()->getSavedValue<bool>("background", false),
+            geode::Mod::get()->getSavedValue<bool>("ai-planning", false)});
         redraw();
         startNext();
     }
@@ -322,6 +392,12 @@ class ChatPopup : public Popup {
         if (busy || closed || pending.empty()) return;
         auto msg = std::move(pending.front());
         pending.pop_front();
+        if (getCredits().halfCredits < CHAT_COST) {
+            addHistory(false, "Not enough Credits for this message.");
+            redraw();
+            startNext();
+            return;
+        }
         auto ui = EditorUI::get();
         auto editor = LevelEditorLayer::get();
         auto snap = snapshot(ui, editor);
@@ -334,6 +410,7 @@ class ChatPopup : public Popup {
         std::string body = "{\"description\":" + matjson::Value(msg.text).dump(0)
             + ",\"style\":" + matjson::Value(msg.style).dump(0)
             + ",\"custom_color\":" + matjson::Value(msg.color).dump(0)
+            + ",\"use_ai\":" + (msg.aiPlanning ? "true" : "false")
             + ",\"change_background\":" + (msg.background ? "true" : "false") + "," + snap.substr(1);
         if (body.size() > 1000000) {
             addHistory(false, "Select a smaller area.");
@@ -358,14 +435,24 @@ class ChatPopup : public Popup {
                 } else if (snapshot(ui, editor) != snap) {
                     addHistory(false, "The level or selection changed. Send the message again.");
                 } else {
-                    addHistory(false, reply.mode == "preset" ?
-                        "Local style preset ready. Placing objects..." : "Decoration ready. Placing objects...");
+                    auto credits = getCredits();
+                    if (credits.halfCredits < CHAT_COST) {
+                        addHistory(false, "Not enough Credits. Nothing was placed.");
+                        if (!closed) { redraw(); startNext(); }
+                        this->release();
+                        return;
+                    }
+                    addHistory(false, reply.mode == "fast" ? "Fast local plan ready. Placing objects..." :
+                        reply.mode == "preset" ? "Local preset ready. Placing objects..." :
+                        "AI plan ready. Placing objects...");
                     auto created = editor->createObjectsFromString(reply.text, true, false);
                     if (created && created->count()) {
+                        spendChatCredits(credits);
+                        saveCredits(credits);
                         editor->dirtifyTriggers();
                         editor->addToUndoList(UndoObject::createWithArray(created, UndoCommand::Paste), false);
                         ui->updateButtons();
-                        addHistory(false, "Placed " + std::to_string(created->count()) + " objects. Use Undo to remove them.");
+                        addHistory(false, "Placed " + std::to_string(created->count()) + " objects. 25 Credits spent. Undo is available.");
                     } else addHistory(false, "No objects were placed.");
                 }
                 if (!closed) { redraw(); startNext(); }

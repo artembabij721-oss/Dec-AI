@@ -5,6 +5,7 @@ import random
 import re
 import hashlib
 import colorsys
+from functools import lru_cache
 from styles import STYLES, STYLE_NAMES, PROFILES
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.error import HTTPError, URLError
@@ -186,6 +187,59 @@ def preset_plan(style, description):
          "scale": 0.28, "color": 2, "motion": "pulse", "duration": 1.5, "amount": 8},
     ]}
 
+def fast_plan(style, description):
+    """Build a scene locally using the requested style and prompt cues."""
+    plan = preset_plan(style, description)
+    text = description.casefold()
+    def contains(*terms):
+        return any(term in text for term in terms)
+
+    for terms, motif, layout in (
+        (("bubble", "пузыр"), "bubble", "scatter"),
+        (("water", "ocean", "аквари", "вод", "океан"), "water", "waves"),
+        (("gear", "machine", "шестер", "механ"), "gear", "grid"),
+        (("star", "space", "звезд", "звёзд", "космос"), "spark", "scatter"),
+        (("ring", "circle", "кольц", "круг"), "ring", "outline"),
+        (("rain", "drop", "дожд", "капл"), "drip", "ribbons"),
+        (("glow", "light", "свет", "свеч"), "glow", "edges"),
+    ):
+        if contains(*terms):
+            plan["layers"][0]["motif"] = motif
+            plan["layers"][0]["layout"] = layout
+            break
+    if contains("dense", "detailed", "много", "детал", "густ"):
+        for layer in plan["layers"]:
+            layer["count"] = min(45, round(layer["count"] * 1.4))
+    elif contains("sparse", "minimal", "мало", "минимал"):
+        for layer in plan["layers"]:
+            layer["count"] = max(4, round(layer["count"] * .65))
+    if contains("no animation", "static", "без анимац", "статич"):
+        for layer in plan["layers"]:
+            layer["motion"] = "none"
+    elif contains("rotate", "вращ"):
+        plan["layers"][1]["motion"] = "rotate"
+    elif contains("pulse", "пульс"):
+        plan["layers"][1]["motion"] = "pulse"
+    elif contains("float", "drift", "плав", "движ"):
+        plan["layers"][1]["motion"] = "drift"
+    for words, color in (
+        (("blue", "син", "голуб"), "#258BFF"), (("red", "красн"), "#F23840"),
+        (("purple", "фиолет"), "#9855FF"), (("green", "зелён", "зелен"), "#38CC68"),
+        (("pink", "розов"), "#FF69B4"), (("orange", "оранж"), "#FF852B"),
+        (("gold", "золот"), "#E5B23B"), (("yellow", "жёлт", "желт"), "#FFE34D"),
+    ):
+        if any(re.search(r"\b" + re.escape(word), text) for word in words):
+            plan["colors"] = custom_palette(color)
+            break
+    return plan
+
+
+@lru_cache(maxsize=32)
+def cached_ai_plan(description, objects_json, style_name):
+    objects = json.loads(objects_json)
+    style = resolve_style(style_name, description)
+    return json.dumps(plan_with_ai(description, objects, style))
+
 
 def plan_with_ai(description, objects, style=None):
     style = style or resolve_style("Auto", description)
@@ -249,10 +303,13 @@ def available_ids(used, start, end, count):
     if not isinstance(used, list) or len(used) > 20000:
         raise ValueError("Invalid ID list")
     occupied = {int(v) for v in used if isinstance(v, int) and not isinstance(v, bool)}
-    free = [v for v in range(start, end + 1) if v not in occupied]
-    if len(free) < count:
-        raise ValueError("Not enough free IDs in this level")
-    return free[:count]
+    free = []
+    for value in range(start, end + 1):
+        if value not in occupied:
+            free.append(value)
+            if len(free) == count:
+                return free
+    raise ValueError("Not enough free IDs in this level")
 
 
 def object_line(oid, x, y, extra=""):
@@ -370,6 +427,41 @@ def make_scene(request, plan):
     return "".join(output)
 
 
+def generate_scene(request):
+    description = request.get("description")
+    if not isinstance(description, str) or not 1 <= len(description.strip()) <= 2000:
+        raise ValueError("Description must contain 1–2000 characters")
+    description = description.strip()
+    style = resolve_style(request.get("style", "Auto"), description)
+    request["_style"] = style[0] + description
+    mode = "fast"
+    plan = None
+    if request.get("use_ai") is True:
+        try:
+            objects_json = json.dumps(request.get("objects"), separators=(",", ":"))
+            plan = json.loads(cached_ai_plan(description, objects_json, style[0]))
+            if not isinstance(plan, dict):
+                raise ValueError("Invalid model plan")
+            mode = "ai"
+        except (HTTPError, URLError, TimeoutError, ValueError, KeyError, TypeError, AttributeError) as error:
+            print("Dec AI: using fast local planning:", type(error).__name__, str(error), flush=True)
+            mode = "preset"
+            plan = None
+    if plan is None:
+        plan = fast_plan(style, description)
+    if palette := custom_palette(request.get("custom_color")):
+        plan["colors"] = palette
+    try:
+        return make_scene(request, plan), mode
+    except (ValueError, KeyError, TypeError, AttributeError):
+        if mode != "ai":
+            raise
+        plan = fast_plan(style, description)
+        if palette := custom_palette(request.get("custom_color")):
+            plan["colors"] = palette
+        return make_scene(request, plan), "preset"
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         pass
@@ -386,7 +478,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == "/health" and self.headers.get("Host") == "127.0.0.1:8765":
-            self.reply(200, "Dec AI bridge v4")
+            self.reply(200, "Dec AI bridge v5")
         else:
             self.reply(404, "Not found")
 
@@ -401,27 +493,9 @@ class Handler(BaseHTTPRequestHandler):
             if not 1 <= size <= 1000000:
                 raise ValueError("Request too large")
             request = json.loads(self.rfile.read(size))
-            description = request.get("description")
-            if not isinstance(description, str) or not 1 <= len(description.strip()) <= 2000:
-                raise ValueError("Description must contain 1–2000 characters")
-            description = description.strip()
-            style = resolve_style(request.get("style", "Auto"), description)
-            request["_style"] = style[0] + description
-            mode = "ai"
-            try:
-                plan = plan_with_ai(description, request.get("objects"), style)
-                if not isinstance(plan, dict):
-                    raise ValueError("Invalid model plan")
-                if palette := custom_palette(request.get("custom_color")):
-                    plan["colors"] = palette
-                scene = make_scene(request, plan)
-            except (HTTPError, URLError, TimeoutError, ValueError, KeyError, TypeError, AttributeError) as error:
-                print("Dec AI: using local preset:", type(error).__name__, str(error), flush=True)
-                mode = "preset"
-                plan = preset_plan(style, description)
-                if palette := custom_palette(request.get("custom_color")):
-                    plan["colors"] = palette
-                scene = make_scene(request, plan)
+            if not isinstance(request, dict):
+                raise ValueError("Invalid request")
+            scene, mode = generate_scene(request)
             self.reply(200, scene, mode)
         except (ValueError, KeyError, TypeError, AttributeError) as error:
             self.reply(400, "Could not generate a valid scene. Select a smaller area and try again.")
@@ -433,6 +507,6 @@ if __name__ == "__main__":
         server = ThreadingHTTPServer(("127.0.0.1", 8765), Handler)
     except OSError:
         raise SystemExit("Port 8765 is unavailable. Stop the old bridge with Ctrl+C and try again.")
-    print("Dec AI bridge v4: http://127.0.0.1:8765 — keep this window open.", flush=True)
+    print("Dec AI bridge v5: http://127.0.0.1:8765 — keep this window open.", flush=True)
     server.serve_forever()
 
