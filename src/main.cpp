@@ -209,7 +209,7 @@ void beginGeneration(std::string description) {
                         alert("The level or selection changed. Generate again.");
                         return;
                     }
-                    auto created = editor->createObjectsFromString(gd::string(scene), true, false);
+                    auto created = editor->createObjectsFromString(scene, true, false);
                     if (!created || !created->count()) { alert("No objects were placed."); return; }
                     editor->dirtifyTriggers();
                     editor->addToUndoList(UndoObject::createWithArray(created, UndoCommand::Paste), false);
