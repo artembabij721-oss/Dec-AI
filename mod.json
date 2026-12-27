@@ -1,0 +1,12 @@
+{
+  "geode": "6.2.0",
+  "gd": {
+    "win": "2.2081"
+  },
+  "id": "decai.decorator",
+  "name": "Dec AI Decorator",
+  "version": "v0.1.0",
+  "developer": "Dec AI",
+  "description": "Experimental local AI decoration assistant for the level editor.",
+  "tags": ["editor"]
+}
