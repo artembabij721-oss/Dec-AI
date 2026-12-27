@@ -80,9 +80,18 @@ class StylePopup : public Popup {
         }
         onClose(nullptr);
     }
-    void onPrev(CCObject*) { if (page > 0) { --page; redraw(); } }
+    void refreshPage(float) { redraw(); }
+    void onPrev(CCObject*) {
+        if (page > 0) {
+            --page;
+            this->scheduleOnce(schedule_selector(StylePopup::refreshPage), 0.f);
+        }
+    }
     void onNext(CCObject*) {
-        if ((page + 1) * perPage < DEC_AI_STYLE_COUNT) { ++page; redraw(); }
+        if ((page + 1) * perPage < DEC_AI_STYLE_COUNT) {
+            ++page;
+            this->scheduleOnce(schedule_selector(StylePopup::refreshPage), 0.f);
+        }
     }
 public:
     ~StylePopup() override { if (selectedLabel) selectedLabel->release(); }
@@ -166,6 +175,47 @@ struct PendingMessage {
     bool background;
 };
 
+std::vector<std::string> wrapChatLines(std::string const& text) {
+    std::vector<std::string> lines;
+    std::string line;
+    size_t glyphs = 0;
+    auto glyphCount = [](std::string const& s) {
+        size_t count = 0;
+        for (unsigned char c : s) if ((c & 0xC0) != 0x80) ++count;
+        return count;
+    };
+    for (size_t i = 0; i < text.size();) {
+        unsigned char c = static_cast<unsigned char>(text[i]);
+        size_t bytes = c < 0x80 ? 1 : c < 0xE0 ? 2 : c < 0xF0 ? 3 : 4;
+        bytes = std::min(bytes, text.size() - i);
+        if (c == '\r') { ++i; continue; }
+        if (c == '\n') {
+            lines.push_back(line);
+            line.clear();
+            glyphs = 0;
+            ++i;
+            continue;
+        }
+        line.append(text, i, bytes);
+        i += bytes;
+        ++glyphs;
+        if (glyphs >= 44) {
+            auto space = line.find_last_of(' ');
+            if (space != std::string::npos && space > 0) {
+                lines.push_back(line.substr(0, space));
+                line = line.substr(space + 1);
+                glyphs = glyphCount(line);
+            } else {
+                lines.push_back(line);
+                line.clear();
+                glyphs = 0;
+            }
+        }
+    }
+    if (!line.empty() || lines.empty()) lines.push_back(line);
+    return lines;
+}
+
 class ChatPopup : public Popup {
     geode::ScrollLayer* scroll = nullptr;
     geode::TextInput* input = nullptr;
@@ -182,20 +232,35 @@ class ChatPopup : public Popup {
         float total = 8.f;
         for (auto const& item : chatHistory) {
             auto row = CCNode::create();
+            auto lines = wrapChatLines(item.text);
+            std::vector<CCLabelBMFont*> labels;
+            float bodyHeight = 0;
+            for (auto const& line : lines) {
+                auto label = CCLabelBMFont::create(line.empty() ? " " : line.c_str(), "chatFont.fnt");
+                if (!label) continue;
+                label->setAnchorPoint({0, 1});
+                float width = label->getContentSize().width;
+                float scale = std::min(.66f, 370.f / std::max(width, 1.f));
+                label->setScale(scale);
+                bodyHeight += std::max(18.f, label->getContentSize().height * scale + 2.f);
+                labels.push_back(label);
+            }
+            bodyHeight = std::max(bodyHeight, 18.f);
             auto title = CCLabelBMFont::create(item.user ? "You" : "Dec AI", "chatFont.fnt");
             title->setAnchorPoint({0, 0});
             title->setScale(.62f);
             title->setColor(item.user ? ccc3(109, 200, 255) : ccc3(157, 220, 178));
-            std::string safe = item.text;
-            std::replace(safe.begin(), safe.end(), '<', ' ');
-            std::replace(safe.begin(), safe.end(), '>', ' ');
-            auto body = geode::SimpleTextArea::create(safe, "chatFont.fnt", .66f, 370.f);
-            float h = std::max(20.f, body->getHeight());
-            body->setPosition({8, 5});
-            title->setPosition({8, h + 7});
+            float rowHeight = bodyHeight + 30;
+            float y = bodyHeight + 5;
+            for (auto label : labels) {
+                label->setPosition({8, y});
+                y -= std::max(18.f, label->getContentSize().height * label->getScale() + 2.f);
+                row->addChild(label);
+            }
+            title->setPosition({8, bodyHeight + 8});
             row->addChild(title);
-            row->addChild(body);
-            float rowHeight = h + 28;
+            row->setAnchorPoint({0, 0});
+            row->setContentSize({388.f, rowHeight});
             auto bg = CCLayerColor::create(item.user ? ccc4(42, 46, 56, 220) : ccc4(35, 38, 44, 220),
                                             388.f, rowHeight);
             row->addChild(bg, -1);
