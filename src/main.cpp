@@ -8,7 +8,12 @@
 #include <Geode/modify/EditorUI.hpp>
 #include <Geode/ui/Popup.hpp>
 #include <Geode/ui/TextInput.hpp>
+#include <Geode/ui/ScrollLayer.hpp>
+#include <Geode/ui/TextArea.hpp>
+#include <Geode/ui/Toggler.hpp>
 #include <Geode/loader/Loader.hpp>
+#include <Geode/loader/Mod.hpp>
+#include "styles.hpp"
 #include <algorithm>
 #include <cmath>
 #include <iomanip>
@@ -18,6 +23,7 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include <deque>
 
 using namespace geode::prelude;
 using geode::CommonFilter;
@@ -68,7 +74,9 @@ std::string numbers(std::set<int> const& ids) {
 }
 
 std::string snapshot(EditorUI* ui, LevelEditorLayer* editor) {
-    if (!ui || !editor || !editor->m_objects) return {};
+    if (!ui || !editor) return {};
+    if (!editor->m_objects || !editor->m_objects->count())
+        return R"({"objects":[{"x":180,"y":120,"w":300,"h":210}],"used_groups":[],"used_colors":[]})";
     std::set<GameObject*> selected;
     if (auto arr = ui->getSelectedObjects()) {
         for (unsigned i = 0; i < arr->count(); ++i)
@@ -112,7 +120,7 @@ struct HttpHandle {
     HttpHandle& operator=(HttpHandle const&) = delete;
 };
 
-struct Reply { bool ok; std::string text; };
+struct Reply { bool ok; std::string text; std::string mode = "ai"; };
 
 Reply generate(std::string const& body) {
     HttpHandle session(WinHttpOpen(L"DecAI/0.1", WINHTTP_ACCESS_TYPE_NO_PROXY,
@@ -132,6 +140,10 @@ Reply generate(std::string const& body) {
     DWORD status = 0, statusSize = sizeof(status);
     WinHttpQueryHeaders(request.h, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
                         WINHTTP_HEADER_NAME_BY_INDEX, &status, &statusSize, WINHTTP_NO_HEADER_INDEX);
+    wchar_t modeBuffer[32] = {};
+    DWORD modeSize = sizeof(modeBuffer);
+    WinHttpQueryHeaders(request.h, WINHTTP_QUERY_CUSTOM, L"X-Dec-AI-Mode",
+                        modeBuffer, &modeSize, WINHTTP_NO_HEADER_INDEX);
     std::string result;
     char buf[8192];
     DWORD got = 0;
@@ -141,7 +153,7 @@ Reply generate(std::string const& body) {
         result.append(buf, got);
         if (result.size() > 1000000) return {false, "Response too large."};
     }
-    return {status == 200, result};
+    return {status == 200, result, std::wstring(modeBuffer) == L"preset" ? "preset" : "ai"};
 }
 
 bool validScene(std::string const& scene) {
@@ -149,7 +161,7 @@ bool validScene(std::string const& scene) {
         85,86,87,899,901,1006,1011,1346,1764,1766,1839,1840,
         1853,1855,1886,1887,1888,1893
     };
-    static std::set<int> const keys = {1,2,3,7,8,9,10,21,22,23,24,28,29,32,34,51,52,57,68,71,45,46,47};
+    static std::set<int> const keys = {1,2,3,6,7,8,9,10,21,22,23,24,28,29,32,34,51,52,57,68,71,45,46,47};
     if (scene.empty() || scene.back() != ';') return false;
     std::istringstream lines(scene);
     std::string line;
@@ -175,88 +187,8 @@ bool validScene(std::string const& scene) {
     return count > 0;
 }
 
-void beginGeneration(std::string description) {
-    if (busy) { alert("Dec AI is already generating."); return; }
-    auto ui = EditorUI::get();
-    auto editor = LevelEditorLayer::get();
-    auto snap = snapshot(ui, editor);
-    if (snap.empty()) {
-        alert("Select a smaller structure in the editor first. Maximum: 3000 objects.");
-        return;
-    }
-    if (description.empty() || description.size() > 2000) {
-        alert("Enter a description (up to 2000 bytes).");
-        return;
-    }
-    auto body = "{\"description\":" + matjson::Value(description).dump(0) + "," + snap.substr(1);
-    if (body.size() > 1000000) { alert("Select a smaller area."); return; }
-    busy = true;
-    Notification::create("Dec AI: generating...", NotificationIcon::Info)->show();
-    std::thread([body = std::move(body), snap = std::move(snap), ui, editor] {
-        auto reply = generate(body);
-        queueInMainThread([reply = std::move(reply), snap, ui, editor] {
-            busy = false;
-            if (EditorUI::get() != ui || LevelEditorLayer::get() != editor) return;
-            if (!reply.ok) { alert(reply.text.c_str()); return; }
-            if (!validScene(reply.text)) { alert("Invalid decoration data."); return; }
-            createQuickPopup(
-                "Dec AI", "Decoration is ready. Place it in the current level?",
-                "Cancel", "Place",
-                [scene = reply.text, snap, ui, editor](FLAlertLayer*, bool confirm) {
-                    if (!confirm) return;
-                    if (EditorUI::get() != ui || LevelEditorLayer::get() != editor) return;
-                    if (snapshot(ui, editor) != snap) {
-                        alert("The level or selection changed. Generate again.");
-                        return;
-                    }
-                    auto created = editor->createObjectsFromString(scene, true, false);
-                    if (!created || !created->count()) { alert("No objects were placed."); return; }
-                    editor->dirtifyTriggers();
-                    editor->addToUndoList(UndoObject::createWithArray(created, UndoCommand::Paste), false);
-                    ui->deselectAll();
-                    ui->selectObjects(created, true);
-                    ui->updateButtons();
-                    Notification::create("Dec AI: decoration placed", NotificationIcon::Success)->show();
-                }
-            );
-        });
-    }).detach();
-}
+#include "chat_ui.hpp"
 
-class PromptPopup : public Popup {
-    TextInput* input = nullptr;
-    bool setup() {
-        if (!Popup::init(420.f, 255.f)) return false;
-        setTitle("Dec AI Decorator");
-        auto hint = CCLabelBMFont::create("Describe the decoration and effects", "chatFont.fnt");
-        hint->setScale(.8f);
-        hint->setPosition({210.f, 202.f});
-        m_mainLayer->addChild(hint);
-        input = TextInput::createMultiline({350.f, 105.f}, "Aquarium, water, bubbles...", "chatFont.fnt");
-        input->setCommonFilter(CommonFilter::Text);
-        input->setMaxCharCount(1000);
-        input->setPosition({210.f, 138.f});
-        m_mainLayer->addChild(input);
-        auto button = CCMenuItemSpriteExtra::create(
-            ButtonSprite::create("Generate"), this, menu_selector(PromptPopup::onGenerate)
-        );
-        button->setPosition({210.f, 40.f});
-        m_buttonMenu->addChild(button);
-        return true;
-    }
-    void onGenerate(CCObject*) {
-        auto description = input->getString();
-        onClose(nullptr);
-        beginGeneration(std::move(description));
-    }
-public:
-    static PromptPopup* create() {
-        auto p = new PromptPopup();
-        if (p->setup()) { p->autorelease(); return p; }
-        delete p;
-        return nullptr;
-    }
-};
 }
 
 class $modify(DecAIEditorUI, EditorUI) {
@@ -276,7 +208,7 @@ class $modify(DecAIEditorUI, EditorUI) {
     }
     void onDecAI(CCObject*) {
         if (busy) { alert("Dec AI is already generating."); return; }
-        if (auto popup = PromptPopup::create()) popup->show();
+        if (auto popup = ChatPopup::create()) popup->show();
     }
 };
 

@@ -1,37 +1,35 @@
-# Dec AI Decorator — сборка на GitHub
+# Dec AI Decorator 0.2
 
-Проект предназначен для Windows, Geometry Dash 2.2081 и Geode 6.2.0. GitHub Actions пытается собрать файл .geode на сервере. Сборка и работа мода в игре пока не проверены.
+For Geometry Dash 2.2091 and Geode 6.2.0 on Windows.
 
-## Загрузка проекта
+## Install
 
-1. Распакуй архив. Открой папку Dec-AI-GitHub, в которой находятся CMakeLists.txt, mod.json, bridge.py, src и .github.
-2. На GitHub создай новый репозиторий, например Dec-AI. Можно выбрать Private. Добавь README при создании, если GitHub предложит.
-3. В репозитории выбери Add file → Upload files. Перетащи содержимое папки Dec-AI-GitHub, включая папки src и .github. Файлы должны лежать в корне репозитория.
-4. Нажми Commit changes. Проверь, что файл .github/workflows/build.yml присутствует в репозитории.
+1. Put the .geode file in the game's geode/mods folder while the game is closed.
+2. Extract the bridge archive. Keep bridge.py and styles.py in the same folder.
+3. Open PowerShell in that folder and run:
 
-Если папка .github не загрузилась, выбери Add file → Create new file, введи имя .github/workflows/build.yml и вставь содержимое одноимённого файла из распакованного архива. Сохрани через Commit changes.
+       python bridge.py
 
-## Получение .geode
+4. Keep the PowerShell window open. Open a level in the editor and press Dec AI.
 
-1. Открой вкладку Actions. После загрузки файлов сборка должна запуститься автоматически.
-2. Открой Build Dec AI for Windows и последний запуск. Если запуска нет, выбери Run workflow → Run workflow.
-3. После успешной сборки открой Artifacts и скачай Dec-AI-Windows. Распакуй скачанный архив и найди файл .geode.
-4. Помести .geode в папку geode/mods игры при закрытой Geometry Dash.
+## Using the chat
 
-Если запуск красный, открой его, затем шаг Build Geode mod. Скопируй текст ошибки из журнала. Исходники C++ ещё требуют проверки сборкой.
+Select an area in the editor, then send a description in the chat. Each sent
+message generates and places decoration. Use the editor's Undo to remove it.
+Messages are processed in order. Closing the chat cancels pending placement.
 
-## Запуск
+Styles opens the catalog of 132 styles. Auto chooses a style from the prompt.
+Settings controls the optional background change and a custom six-digit hex
+decoration color. Leave the color empty for automatic palettes. The background
+option adds a color trigger at the start of the level.
 
-На компьютере нужны Geometry Dash с Geode, Python и Ollama. В PowerShell скачай модель, если её ещё нет.
+Ollama with qwen2.5:3b is used when available. Install the model with:
 
     ollama pull qwen2.5:3b
 
-В папке проекта запусти локальный мост и оставь окно открытым.
+If Ollama is unavailable or returns an invalid plan, the bridge uses a local
+style preset and reports this in the chat. Styles share a limited set of
+decoration objects and layouts. They are approximate interpretations.
 
-    python bridge.py
-
-Открой уровень в редакторе, при желании выдели участок, нажми Dec AI и опиши декор. Перед добавлением объектов появится подтверждение. Начни с копии уровня.
-
-Прототип поддерживает ограниченный набор декора, движение, разовый поворот и цветовые импульсы. Он не создаёт произвольные циклы. Цветовые триггеры используют каналы 900–999, свободные среди найденных ссылок на объекты. Проверь результат в режиме тестирования.
-
-Локальные C++-инструменты для облачной сборки не нужны. Для GitHub Actions нужны аккаунт и доступные минуты сборки по условиям твоего тарифа.
+Use a copy of your level while testing. The bridge supports a maximum of 3000
+selected objects, and the generated area must fit within 6000 by 1800 units.

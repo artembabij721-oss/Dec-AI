@@ -3,6 +3,9 @@ import json
 import math
 import random
 import re
+import hashlib
+import colorsys
+from styles import STYLES, STYLE_NAMES, PROFILES
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
@@ -28,7 +31,7 @@ SCHEMA = {
                 "type": "object",
                 "properties": {
                     "motif": {"type": "string", "enum": list(MOTIFS)},
-                    "layout": {"type": "string", "enum": ["scatter", "bottom", "waves", "edges"]},
+                    "layout": {"type": "string", "enum": ["scatter", "bottom", "waves", "edges", "grid", "outline", "ribbons"]},
                     "count": {"type": "integer", "minimum": 1, "maximum": 45},
                     "scale": {"type": "number", "minimum": 0.15, "maximum": 3},
                     "color": {"type": "integer", "minimum": 0, "maximum": 2},
@@ -45,19 +48,161 @@ SCHEMA = {
     "additionalProperties": False,
 }
 
+COLOR_NAMES = {
+    "blue": "#247BFF", "cyan": "#42E5FF", "aqua": "#42E5FF",
+    "turquoise": "#22C8C8", "teal": "#008C91", "white": "#FFFFFF",
+    "black": "#10121C", "red": "#FF3048", "orange": "#FF852B",
+    "yellow": "#FFE34D", "green": "#38D96B", "purple": "#9855FF",
+    "pink": "#FF69B4", "magenta": "#FF33CC",
+    "синий": "#247BFF", "голубой": "#42E5FF", "белый": "#FFFFFF",
+    "красный": "#FF3048", "зелёный": "#38D96B", "зеленый": "#38D96B",
+    "фиолетовый": "#9855FF", "розовый": "#FF69B4",
+}
 
-def plan_with_ai(description, objects):
+
+def normalize_palette(colors, description):
+    """Convert common model color formats to three valid RGB strings."""
+    text = description.casefold()
+    if any(word in text for word in ("water", "aquarium", "ocean", "вод", "аквари", "океан")):
+        fallback = ["#1479B8", "#42E5FF", "#C5F7FF"]
+    elif any(word in text for word in ("lava", "fire", "огон", "лав", "огнен")):
+        fallback = ["#A51D23", "#FF652B", "#FFD45A"]
+    elif any(word in text for word in ("space", "cosmic", "косм", "звезд", "звёзд")):
+        fallback = ["#302269", "#9855FF", "#83DFFF"]
+    else:
+        fallback = ["#3468CC", "#42D6D0", "#D5EEFF"]
+
+    result = []
+    for value in colors[:3] if isinstance(colors, list) else []:
+        color = None
+        if isinstance(value, str):
+            raw = value.strip().casefold()
+            color = COLOR_NAMES.get(raw)
+            digits = raw.removeprefix("#").removeprefix("0x")
+            if color is None and re.fullmatch(r"[0-9a-f]{6}", digits):
+                color = "#" + digits.upper()
+            elif color is None and raw.startswith("#") and re.fullmatch(r"[0-9a-f]{3}", digits):
+                color = "#" + "".join(c * 2 for c in digits).upper()
+        elif (isinstance(value, list) and len(value) == 3
+              and all(type(v) is int and 0 <= v <= 255 for v in value)):
+            color = "#{:02X}{:02X}{:02X}".format(*value)
+        result.append(color)
+    return [(result[i] if i < len(result) and result[i] else fallback[i]) for i in range(3)]
+
+def normalize_layer_numbers(layers):
+    """Keep model-generated parameters within the supported ranges."""
+    if not isinstance(layers, list):
+        return layers
+    for layer in layers:
+        if not isinstance(layer, dict):
+            continue
+        for key, low, high, default, integer in (
+            ("count", 1, 45, 12, True),
+            ("color", 0, 2, 0, True),
+            ("scale", 0.15, 3, 0.8, False),
+            ("duration", 0.2, 5, 2, False),
+            ("amount", 1, 90, 12, False),
+        ):
+            try:
+                raw = layer.get(key)
+                value = float(raw) if not isinstance(raw, bool) else default
+                if not math.isfinite(value):
+                    value = default
+            except (TypeError, ValueError, OverflowError):
+                value = default
+            value = max(low, min(high, value))
+            layer[key] = round(value) if integer else value
+    return layers
+
+
+def resolve_style(name, description):
+    if name in STYLE_NAMES and name != "Auto":
+        return next(row for row in STYLES if row[0] == name)
+    words = description.casefold()
+    for terms, target in (
+        (("aquarium", "underwater", "аквари", "подвод"), "Underwater"),
+        (("water", "ocean", "вода", "воды", "океан"), "Ocean"),
+        (("space", "galaxy", "космос", "галактик"), "Space"),
+        (("lava", "fire", "лава", "огонь"), "Hell"),
+        (("cyber", "кибер"), "Cyberpunk"), (("tech", "техно"), "Tech"),
+        (("forest", "лес", "nature", "природ"), "Nature"),
+        (("pixel", "пиксель"), "Pixel Art"), (("neon", "неон"), "Neon"),
+        (("ice", "snow", "лед", "лёд", "снег"), "Frozen"),
+        (("horror", "страш"), "Horror"),
+    ):
+        if any(term in words for term in terms):
+            return next(row for row in STYLES if row[0] == target)
+    return STYLES[0]
+
+
+def custom_palette(value):
+    if not isinstance(value, str) or not re.fullmatch(r"#?[0-9a-fA-F]{6}", value.strip()):
+        return None
+    raw = value.strip().lstrip("#")
+    rgb = [int(raw[i:i + 2], 16) for i in (0, 2, 4)]
+    def mix(target, weight):
+        return "#" + "".join(f"{round(c * (1 - weight) + target * weight):02X}" for c in rgb)
+    return [mix(0, 0.65), "#" + raw.upper(), mix(255, 0.65)]
+
+
+def preset_plan(style, description):
+    name, family, _ = style
+    colors, motif, layout, motion, density = PROFILES[family]
+    seed = int.from_bytes(hashlib.sha256((name + description).encode()).digest()[:4], "big")
+    colors = list(colors)
+    if family not in ("mono", "pixel"):
+        shift = (int.from_bytes(hashlib.sha256(name.encode()).digest()[:2], "big") % 17 - 8) / 360
+        adjusted = []
+        for color in colors:
+            rgb = [int(color[i:i + 2], 16) / 255 for i in (1, 3, 5)]
+            h, s, v = colorsys.rgb_to_hsv(*rgb)
+            adjusted.append("#" + "".join(f"{round(c * 255):02X}" for c in
+                            colorsys.hsv_to_rgb((h + shift) % 1, s, v)))
+        colors = adjusted
+    themes = {
+        "Red Theme": "#E53640", "Blue Theme": "#267CFF", "Purple Theme": "#884BEE",
+        "Green Theme": "#27B65C", "Orange Theme": "#F87A24", "Golden": "#D9A32F",
+        "Underwater": "#187DAA", "Ocean": "#1768A0", "Hell": "#D52C25",
+    }
+    if name in themes:
+        colors = custom_palette(themes[name])
+    if name == "Nine Circles":
+        motif, layout, motion = "gear", "waves", "rotate"
+    elif name in ("1.0 Style", "Minimalistic", "Wireframe", "Outline"):
+        density = 12
+    elif name in ("1.9 Style", "2.0 Style", "2.1 Style", "2.2 Style"):
+        density += ("1.9 Style", "2.0 Style", "2.1 Style", "2.2 Style").index(name) * 4
+    elif name in ("Pixel Art", "Voxel", "Digital", "Glitch"):
+        layout = "grid"
+    secondary = {"water": "bubble", "gear": "spark", "ring": "glow",
+                 "drip": "glow", "spark": "glow", "glow": "spark"}[motif]
+    return {"colors": list(colors), "layers": [
+        {"motif": motif, "layout": layout, "count": density, "scale": 1.15,
+         "color": 0, "motion": "none", "duration": 2, "amount": 12},
+        {"motif": secondary, "layout": "waves" if seed % 2 else "ribbons",
+         "count": min(45, density + 6), "scale": 0.55, "color": 1,
+         "motion": motion, "duration": 2.5, "amount": 15},
+        {"motif": motif, "layout": "scatter", "count": 12 + seed % 9,
+         "scale": 0.28, "color": 2, "motion": "pulse", "duration": 1.5, "amount": 8},
+    ]}
+
+
+def plan_with_ai(description, objects, style=None):
+    style = style or resolve_style("Auto", description)
     instruction = (
         "You design decorative scenes for Geometry Dash. Return only JSON matching the schema. "
         "Follow the creator's description. Choose three hex RGB colors (#RRGGBB), then layers. "
         "bubble = expanding rings and small glow; water = wavy slabs and glow; "
         "glow = luminous orbs; spark = small geometric marks; gear = decorative gears; "
         "drip = animated droplets; ring = expanding rings. "
-        "Layouts: scatter throughout, bottom along floor, waves in sinusoidal bands, edges along top/bottom. "
+        "Layouts: scatter throughout, bottom along floor, waves in sinusoidal bands, edges along top/bottom, "
+        "grid in rows, outline around the border, ribbons in sweeping curves. "
         "Motion: drift moves a layer up then down along the player's path, pulse changes its color, "
         "rotate turns a layer once. Duration is seconds; amount is move distance (1–30) "
         "or rotation degrees (1–90). Use several distinct layers when useful. "
-        "All objects are background decoration. Do not invent object IDs."
+        "All objects are background decoration. Do not invent object IDs. "
+        f"Visual style: {style[0]}. Design guidance: {style[2]}. "
+        "Use 3 to 5 complementary layers with a clear foreground and background hierarchy."
     )
     if not isinstance(objects, list) or not 1 <= len(objects) <= 3000:
         raise ValueError("Invalid selection")
@@ -80,16 +225,23 @@ def plan_with_ai(description, objects):
                      {"role": "user", "content": description + "\nLevel geometry: " + json.dumps(geometry)}],
     }).encode("utf-8")
     req = Request(OLLAMA, data=body, headers={"Content-Type": "application/json"})
-    with urlopen(req, timeout=300) as response:
+    with urlopen(req, timeout=120) as response:
         answer = json.load(response)["message"]["content"]
-    return json.loads(answer)
+    plan = json.loads(answer)
+    if isinstance(plan, dict):
+        palette = normalize_palette(plan.get("colors"), description)
+        if plan.get("colors") != palette:
+            print("Dec AI: normalized the model's color palette.", flush=True)
+        plan["colors"] = palette
+        plan["layers"] = normalize_layer_numbers(plan.get("layers"))
+    return plan
 
 
-def finite_number(value, low, high):
+def finite_number(value, low, high, label="Number"):
     if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError("Expected a number")
+        raise ValueError(f"{label}: expected a number")
     if not math.isfinite(value) or not low <= value <= high:
-        raise ValueError("Number outside permitted range")
+        raise ValueError(f"{label} outside permitted range [{low}, {high}]")
     return float(value)
 
 
@@ -113,10 +265,10 @@ def make_scene(request, plan):
         raise ValueError("Select a smaller area of the level")
     points = []
     for obj in objects:
-        x = finite_number(obj["x"], -1000000, 1000000)
-        y = finite_number(obj["y"], -1000000, 1000000)
-        w = finite_number(obj["w"], 1, 300)
-        h = finite_number(obj["h"], 1, 300)
+        x = finite_number(obj["x"], -1000000, 1000000, "Object X")
+        y = finite_number(obj["y"], -1000000, 1000000, "Object Y")
+        w = finite_number(obj["w"], 1, 300, "Object width")
+        h = finite_number(obj["h"], 1, 300, "Object height")
         points.append((x, y, w, h))
     left = max(30, min(x - w / 2 for x, y, w, h in points))
     right = max(x + w / 2 for x, y, w, h in points)
@@ -136,14 +288,14 @@ def make_scene(request, plan):
         raise ValueError("Invalid layers")
     for layer in layers:
         if (not isinstance(layer, dict) or layer.get("motif") not in MOTIFS
-                or layer.get("layout") not in ("scatter", "bottom", "waves", "edges")
+                or layer.get("layout") not in ("scatter", "bottom", "waves", "edges", "grid", "outline", "ribbons")
                 or layer.get("motion") not in ("none", "drift", "pulse", "rotate")
                 or type(layer.get("count")) is not int or not 1 <= layer["count"] <= 45
                 or type(layer.get("color")) is not int or not 0 <= layer["color"] <= 2):
             raise ValueError("Invalid layer")
-        finite_number(layer["scale"], 0.15, 3)
-        finite_number(layer["duration"], 0.2, 5)
-        finite_number(layer["amount"], 1, 90)
+        finite_number(layer["scale"], 0.15, 3, "Layer scale")
+        finite_number(layer["duration"], 0.2, 5, "Layer duration")
+        finite_number(layer["amount"], 1, 90, "Layer amount")
     channels = available_ids(request.get("used_colors", []), 900, 999, 3)
     groups = iter(available_ids(request.get("used_groups", []), 100, 9999, len(layers) * 2))
     output = []
@@ -151,7 +303,11 @@ def make_scene(request, plan):
         r, g, b = color
         output.append(object_line(899, 1, top + 150,
                                   f",23,{channel},7,{r},8,{g},9,{b},10,0"))
-    rng = random.Random(17)
+    if request.get("change_background") is True:
+        r, g, b = (round(c * 0.35) for c in rgb[0])
+        output.append(object_line(899, 1, top + 180, f",23,1000,7,{r},8,{g},9,{b},10,0"))
+    seed = hashlib.sha256(str(request.get("_style", "")).encode()).digest()
+    rng = random.Random(int.from_bytes(seed[:4], "big"))
     width, height = right - left, top - bottom
     for layer in layers:
         group, center = next(groups), next(groups)
@@ -170,6 +326,21 @@ def make_scene(request, plan):
             elif layout == "edges":
                 x = left + width * t
                 y = bottom + height * (0.08 if i % 2 else 0.92)
+            elif layout == "grid":
+                columns = max(1, math.ceil(math.sqrt(count * width / max(height, 1))))
+                rows = math.ceil(count / columns)
+                x = left + width * ((i % columns) + 0.5) / columns
+                y = bottom + height * ((i // columns) + 0.5) / rows
+            elif layout == "outline":
+                side = int(t * 4)
+                u = (t * 4) % 1
+                x, y = ((left + width * u, bottom + height * .07) if side == 0 else
+                        (right - width * .07, bottom + height * u) if side == 1 else
+                        (right - width * u, top - height * .07) if side == 2 else
+                        (left + width * .07, top - height * u))
+            elif layout == "ribbons":
+                x = left + width * t
+                y = bottom + height * (0.15 + 0.7 * t + 0.09 * math.sin(t * math.tau * 2))
             else:
                 x = rng.uniform(left, right)
                 y = rng.uniform(bottom, top)
@@ -177,7 +348,9 @@ def make_scene(request, plan):
             oid = rng.choice(MOTIFS[layer["motif"]])
             membership = f"{group}.{center}" if i == 0 and layer["motion"] == "rotate" else str(group)
             parent = ",34,1" if i == 0 and layer["motion"] == "rotate" else ""
-            output.append(object_line(oid, x, y, f",21,{color},22,{color},24,-3,32,{scale:.3f},57,{membership}{parent}"))
+            angle = (18 * math.cos(t * math.tau * 2) if layout in ("waves", "ribbons") else 0)
+            rotation = f",6,{angle:.2f}" if angle else ""
+            output.append(object_line(oid, x, y, f",21,{color},22,{color},24,-3,32,{scale:.3f},57,{membership}{parent}{rotation}"))
         trigger_x = max(1, left - 60)
         trigger_y = top + 90
         motion = layer["motion"]
@@ -201,13 +374,21 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         pass
 
-    def reply(self, status, text):
+    def reply(self, status, text, mode=None):
         data = text.encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "text/plain; charset=utf-8")
+        if mode:
+            self.send_header("X-Dec-AI-Mode", mode)
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
+
+    def do_GET(self):
+        if self.path == "/health" and self.headers.get("Host") == "127.0.0.1:8765":
+            self.reply(200, "Dec AI bridge v4")
+        else:
+            self.reply(404, "Not found")
 
     def do_POST(self):
         if (self.path != "/generate" or self.headers.get("Origin")
@@ -223,16 +404,35 @@ class Handler(BaseHTTPRequestHandler):
             description = request.get("description")
             if not isinstance(description, str) or not 1 <= len(description.strip()) <= 2000:
                 raise ValueError("Description must contain 1–2000 characters")
-            scene = make_scene(request, plan_with_ai(description.strip(), request.get("objects")))
-            self.reply(200, scene)
-        except (HTTPError, URLError, TimeoutError):
-            self.reply(503, "Ollama is unavailable. Start Ollama and pull qwen2.5:3b.")
+            description = description.strip()
+            style = resolve_style(request.get("style", "Auto"), description)
+            request["_style"] = style[0] + description
+            mode = "ai"
+            try:
+                plan = plan_with_ai(description, request.get("objects"), style)
+                if not isinstance(plan, dict):
+                    raise ValueError("Invalid model plan")
+                if palette := custom_palette(request.get("custom_color")):
+                    plan["colors"] = palette
+                scene = make_scene(request, plan)
+            except (HTTPError, URLError, TimeoutError, ValueError, KeyError, TypeError, AttributeError) as error:
+                print("Dec AI: using local preset:", type(error).__name__, str(error), flush=True)
+                mode = "preset"
+                plan = preset_plan(style, description)
+                if palette := custom_palette(request.get("custom_color")):
+                    plan["colors"] = palette
+                scene = make_scene(request, plan)
+            self.reply(200, scene, mode)
         except (ValueError, KeyError, TypeError, AttributeError) as error:
             self.reply(400, "Could not generate a valid scene. Select a smaller area and try again.")
             print(type(error).__name__, str(error), flush=True)
 
 
 if __name__ == "__main__":
-    print("Dec AI bridge: http://127.0.0.1:8765 — keep this window open.", flush=True)
-    ThreadingHTTPServer(("127.0.0.1", 8765), Handler).serve_forever()
+    try:
+        server = ThreadingHTTPServer(("127.0.0.1", 8765), Handler)
+    except OSError:
+        raise SystemExit("Port 8765 is unavailable. Stop the old bridge with Ctrl+C and try again.")
+    print("Dec AI bridge v4: http://127.0.0.1:8765 — keep this window open.", flush=True)
+    server.serve_forever()
 
