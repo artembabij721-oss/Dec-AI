@@ -65,7 +65,25 @@ CCMenu* uiMenu(CCNode* parent) {
     return menu;
 }
 
-class StylePopup : public Popup {
+class AlignedPopup : public Popup {
+protected:
+    bool initCanvas(float width, float height) {
+        if (!Popup::init(width, height)) return false;
+        // All child coordinates in these windows use the bottom-left of the
+        // popup as their origin, regardless of the Cocos layer defaults.
+        m_mainLayer->ignoreAnchorPointForPosition(false);
+        m_mainLayer->setAnchorPoint({.5f, .5f});
+        m_mainLayer->setContentSize({width, height});
+        m_mainLayer->setPosition(CCDirector::get()->getWinSize() / 2.f);
+        m_bgSprite->ignoreAnchorPointForPosition(false);
+        m_bgSprite->setAnchorPoint({.5f, .5f});
+        m_bgSprite->setPosition({width / 2, height / 2});
+        m_mainLayer->updateLayout();
+        return true;
+    }
+};
+
+class StylePopup : public AlignedPopup {
     CCNode* pageNode = nullptr;
     CCLabelBMFont* selectedLabel = nullptr;
     int page = 0;
@@ -88,7 +106,7 @@ class StylePopup : public Popup {
                 std::to_string((DEC_AI_STYLE_COUNT + perPage - 1) / perPage), {210, 29}, .65f);
     }
     bool setup() {
-        if (!Popup::init(440, 300)) return false;
+        if (!initCanvas(440, 300)) return false;
         setTitle("Decoration Styles");
         page = savedStyle() / perPage;
         pageNode = CCNode::create();
@@ -135,12 +153,12 @@ public:
     }
 };
 
-class SettingsPopup : public Popup {
+class SettingsPopup : public AlignedPopup {
     geode::TextInput* colorInput = nullptr;
     geode::Toggler* background = nullptr;
     geode::Toggler* aiPlanning = nullptr;
     bool setup() {
-        if (!Popup::init(420, 285)) return false;
+        if (!initCanvas(420, 285)) return false;
         setTitle("Dec AI Settings");
         uiLabel(m_mainLayer, "Change level background", {155, 230}, .75f);
         background = geode::Toggler::createWithStandardSprites(.75f);
@@ -250,7 +268,7 @@ std::vector<std::string> wrapChatLines(std::string const& text) {
     return lines;
 }
 
-class ChatPopup : public Popup {
+class ChatPopup : public AlignedPopup {
     geode::ScrollLayer* scroll = nullptr;
     geode::TextInput* input = nullptr;
     CCLabelBMFont* styleLabel = nullptr;
@@ -293,6 +311,9 @@ class ChatPopup : public Popup {
             row->setContentSize({388.f, rowHeight});
             auto bg = CCLayerColor::create(item.user ? ccc4(42, 46, 56, 220) : ccc4(35, 38, 44, 220),
                                             388.f, rowHeight);
+            bg->ignoreAnchorPointForPosition(false);
+            bg->setAnchorPoint({0, 0});
+            bg->setPosition({0, 0});
             row->addChild(bg, -1);
             return {row, rowHeight, item};
     }
@@ -344,12 +365,15 @@ class ChatPopup : public Popup {
     }
     bool setup() {
         loadHistory();
-        if (!Popup::init(440, 300)) return false;
+        if (!initCanvas(440, 300)) return false;
         setTitle("Dec AI Chat");
         auto panel = CCLayerColor::create(ccc4(21, 23, 28, 230), 400, 158);
+        panel->ignoreAnchorPointForPosition(false);
+        panel->setAnchorPoint({0, 0});
         panel->setPosition({20, 81});
         m_mainLayer->addChild(panel);
-        scroll = geode::ScrollLayer::create(CCRect(22, 85, 396, 150));
+        scroll = geode::ScrollLayer::create(CCSize(396, 150));
+        scroll->setPosition({220, 160});
         m_mainLayer->addChild(scroll, 2);
         uiLabel(m_mainLayer, "Style", {45, 260}, .62f);
         styleLabel = uiLabel(m_mainLayer, DEC_AI_STYLES[savedStyle()], {136, 260}, .62f);
